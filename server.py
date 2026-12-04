@@ -62,6 +62,7 @@ def parse_args():
     p.add_argument("--config", default=os.environ.get("FILEDECK_CONFIG"), help="Path to config.json (default: <data-dir>/config.json)")
     p.add_argument("--pin", default=os.environ.get("FILEDECK_PIN"), help="6-digit PIN override")
     p.add_argument("--title", default=os.environ.get("FILEDECK_TITLE"), help="Custom app title (default: FileDeck)")
+    p.add_argument("--clear-cache", action="store_true", help="Clear thumbnail and video clip caches before starting")
     return p.parse_args()
 
 ARGS = parse_args()
@@ -72,8 +73,66 @@ CONFIG_PATH = os.path.abspath(ARGS.config) if ARGS.config else os.path.join(DATA
 DB_PATH = os.path.join(DATA_DIR, "state.db")
 
 os.makedirs(DATA_DIR, exist_ok=True)
+if ARGS.clear_cache:
+    shutil.rmtree(THUMB_DIR, ignore_errors=True)
+    shutil.rmtree(CLIP_DIR, ignore_errors=True)
 os.makedirs(THUMB_DIR, exist_ok=True)
 os.makedirs(CLIP_DIR, exist_ok=True)
+
+MAX_CACHE_BYTES = 500 * 1024 * 1024
+LOGIN_ATTEMPTS = {}
+LOGIN_LOCK = threading.Lock()
+MAX_LOGIN_FAILS = 5
+LOGIN_WINDOW_SEC = 60
+
+def check_login_rate_limit(ip):
+    now = time.time()
+    with LOGIN_LOCK:
+        fails = [t for t in LOGIN_ATTEMPTS.get(ip, []) if now - t < LOGIN_WINDOW_SEC]
+        LOGIN_ATTEMPTS[ip] = fails
+        if len(fails) >= MAX_LOGIN_FAILS:
+            retry = int(LOGIN_WINDOW_SEC - (now - fails[0])) + 1
+            return max(1, retry)
+        return 0
+
+def record_login_fail(ip):
+    with LOGIN_LOCK:
+        LOGIN_ATTEMPTS.setdefault(ip, []).append(time.time())
+
+def clear_login_fails(ip):
+    with LOGIN_LOCK:
+        LOGIN_ATTEMPTS.pop(ip, None)
+
+def prune_cache_dirs(max_bytes):
+    if not max_bytes or max_bytes <= 0:
+        return
+    entries = []
+    total = 0
+    for d in (THUMB_DIR, CLIP_DIR):
+        try:
+            with os.scandir(d) as it:
+                for e in it:
+                    try:
+                        st = e.stat(follow_symlinks=False)
+                        if stat.S_ISREG(st.st_mode):
+                            entries.append((st.st_mtime, st.st_size, e.path))
+                            total += st.st_size
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    if total <= max_bytes:
+        return
+    entries.sort()
+    target = int(max_bytes * 0.8)
+    for _, sz, fp in entries:
+        if total <= target:
+            break
+        try:
+            os.remove(fp)
+            total -= sz
+        except OSError:
+            pass
 
 def load_or_create_config():
     if os.path.isfile(CONFIG_PATH):
@@ -92,6 +151,7 @@ def load_or_create_config():
             "exclude": [],
             "skip_files": [".DS_Store", "Thumbs.db"],
             "skip_dirs": ["@eaDir", "#recycle", "__MACOSX", ".git"],
+            "max_cache_mb": 500,
             "scopes": [],
             "destinations": {},
         }
@@ -148,6 +208,7 @@ SKIP_DIRS = set(CONFIG.get("skip_dirs") or ["@eaDir", "#recycle", "__MACOSX", ".
 ARCHIVE_DESTS = CONFIG.get("destinations") or {}
 PRESET_SCOPES = CONFIG.get("scopes") or []
 DEFAULT_SCOPE = (CONFIG.get("default_scope") or "").strip("/")
+MAX_CACHE_BYTES = int(CONFIG.get("max_cache_mb", 500)) * 1024 * 1024
 
 if ARGS.pin:
     CONFIG["pin"] = str(ARGS.pin)
@@ -239,6 +300,19 @@ def safe_trash_path(rel_path):
     cand = os.path.realpath(os.path.join(TRASH_REAL, rel_path))
     if not cand.startswith(TRASH_REAL + os.sep):
         raise ValueError("Path escapes trash root")
+    return cand
+
+def safe_dest_dir(dest_root, subfolder=""):
+    root_real = os.path.realpath(os.path.expanduser(dest_root))
+    sub = (subfolder or "").strip().strip("/")
+    if not sub:
+        return root_real
+    parts = [p for p in sub.replace("\\", "/").split("/") if p not in ("", ".")]
+    if any(p == ".." for p in parts):
+        raise ValueError("Invalid subfolder path")
+    cand = os.path.realpath(os.path.join(root_real, *parts))
+    if cand != root_real and not cand.startswith(root_real + os.sep):
+        raise ValueError("Subfolder escapes destination root")
     return cand
 
 def unique_path(dst):
@@ -806,7 +880,7 @@ class SwiperHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def send_file_stream(self, path, content_type=None, cache_sec=0, head_only=False):
+    def send_file_stream(self, path, content_type=None, cache_sec=0, head_only=False, sandbox=False):
         if not os.path.isfile(path):
             self.send_error(404)
             return
@@ -836,6 +910,9 @@ class SwiperHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("Content-Length", str(length))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if sandbox:
+            self.send_header("Content-Security-Policy", "sandbox")
         if status == 206:
             self.send_header("Content-Range", f"bytes {start}-{end}/{sz}")
         if cache_sec > 0:
@@ -887,9 +964,14 @@ class SwiperHandler(BaseHTTPRequestHandler):
             self.send_file_stream(os.path.join(APP_DIR, "index.html"), "text/html; charset=utf-8", head_only=head_only)
             return
 
-        if path in ("/static/pdf.min.js", "/static/pdf.worker.min.js"):
+        if path == "/api/health":
+            self.send_json({"ok": True})
+            return
+
+        if path in ("/static/pdf.min.js", "/static/pdf.worker.min.js", "/static/icon.svg", "/static/icon-180.png"):
             fn = os.path.basename(path)
-            self.send_file_stream(os.path.join(STATIC_DIR, fn), "application/javascript; charset=utf-8", cache_sec=604800, head_only=head_only)
+            ctype = "application/javascript; charset=utf-8" if fn.endswith(".js") else ("image/svg+xml" if fn.endswith(".svg") else "image/png")
+            self.send_file_stream(os.path.join(STATIC_DIR, fn), ctype, cache_sec=604800, head_only=head_only)
             return
 
         if path == "/manifest.json":
@@ -900,6 +982,10 @@ class SwiperHandler(BaseHTTPRequestHandler):
                 "display": "standalone",
                 "background_color": "#0c0c0d",
                 "theme_color": "#0c0c0d",
+                "icons": [
+                    {"src": "/static/icon.svg", "sizes": "any", "type": "image/svg+xml"},
+                    {"src": "/static/icon-180.png", "sizes": "180x180", "type": "image/png"},
+                ],
             })
             return
 
@@ -1160,7 +1246,7 @@ class SwiperHandler(BaseHTTPRequestHandler):
             ext = os.path.splitext(abs_p)[1].lower()
             kind = classify_kind(ext)
             if path == "/api/raw":
-                self.send_file_stream(abs_p, head_only=head_only)
+                self.send_file_stream(abs_p, head_only=head_only, sandbox=True)
                 return
             if path == "/api/text":
                 self.send_json(extract_text_preview(abs_p, ext))
@@ -1173,13 +1259,13 @@ class SwiperHandler(BaseHTTPRequestHandler):
                 if not clip:
                     self.send_error(500)
                     return
-                self.send_file_stream(clip, "video/mp4", cache_sec=86400, head_only=head_only)
+                self.send_file_stream(clip, "video/mp4", cache_sec=86400, head_only=head_only, sandbox=True)
                 return
             thumb = get_or_make_thumbnail(abs_p, ext, kind)
             if not thumb:
                 self.send_error(404)
                 return
-            self.send_file_stream(thumb, cache_sec=86400, head_only=head_only)
+            self.send_file_stream(thumb, cache_sec=86400, head_only=head_only, sandbox=True)
             return
 
         self.send_error(404)
@@ -1189,14 +1275,25 @@ class SwiperHandler(BaseHTTPRequestHandler):
         path = parsed.path
 
         if path == "/api/login":
+            ip = self.client_address[0]
+            retry = check_login_rate_limit(ip)
+            if retry > 0:
+                self.send_json(
+                    {"ok": False, "error": f"Too many attempts. Try again in {retry}s."},
+                    status=429,
+                    extra_headers={"Retry-After": str(retry)},
+                )
+                return
             body = self.read_json_body()
             pin = str(body.get("pin", "")).strip()
             if hmac.compare_digest(pin, str(CONFIG["pin"])):
+                clear_login_fails(ip)
                 self.send_json(
                     {"ok": True},
                     extra_headers={"Set-Cookie": f"ls_sess={SESSION_TOKEN}; Path=/; Max-Age=2592000; HttpOnly; SameSite=Lax"},
                 )
             else:
+                record_login_fail(ip)
                 self.send_json({"ok": False, "error": "Wrong PIN"}, status=401)
             return
 
@@ -1321,7 +1418,7 @@ class SwiperHandler(BaseHTTPRequestHandler):
                     except OSError:
                         pass
                 cleanup_empty_parents(os.path.join(folder_abs, "_"), INBOX_REAL)
-                cache_remove_paths([it["rel_path"] for it in targets])
+                cache_remove_paths([rel for rel, _, _ in target_files])
             self.send_json({"ok": True, "affected": affected, "bytes": total_sz})
             return
 
@@ -1341,8 +1438,11 @@ class SwiperHandler(BaseHTTPRequestHandler):
                 return
 
             dest_root = ARCHIVE_DESTS[dest_key]["path"]
-            sub = body.get("subfolder", "").strip("/").replace("..", "")
-            parent_dest = os.path.join(dest_root, sub) if sub else dest_root
+            try:
+                parent_dest = safe_dest_dir(dest_root, body.get("subfolder", ""))
+            except ValueError as e:
+                self.send_json({"error": str(e)}, status=403)
+                return
             os.makedirs(parent_dest, exist_ok=True)
             dst_folder = unique_path(os.path.join(parent_dest, os.path.basename(folder_abs)))
 
@@ -1391,8 +1491,11 @@ class SwiperHandler(BaseHTTPRequestHandler):
                 return
 
             dest_root = ARCHIVE_DESTS[dest_key]["path"]
-            sub = body.get("subfolder", "").strip("/").replace("..", "")
-            target_dir = os.path.join(dest_root, sub) if sub else dest_root
+            try:
+                target_dir = safe_dest_dir(dest_root, body.get("subfolder", ""))
+            except ValueError as e:
+                self.send_json({"error": str(e)}, status=403)
+                return
             os.makedirs(target_dir, exist_ok=True)
             dst_abs = unique_path(os.path.join(target_dir, os.path.basename(src_abs)))
             sz = os.path.getsize(src_abs)
@@ -1511,6 +1614,7 @@ def main():
     print(f"PIN:    {CONFIG['pin']}", flush=True)
     print(f"Login:  http://{host}:{port}/?token={SESSION_TOKEN}", flush=True)
     print(f"Tools:  {tools}", flush=True)
+    threading.Thread(target=prune_cache_dirs, args=(MAX_CACHE_BYTES,), daemon=True).start()
     threading.Thread(target=_get_root_items, daemon=True).start()
     try:
         server.serve_forever()

@@ -19,6 +19,7 @@
     ".git",
     "node_modules"
   ],
+  "max_cache_mb": 500,
   "scopes": [],
   "destinations": {
     "archive": {

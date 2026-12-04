@@ -7,6 +7,8 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="FileDeck">
 <meta name="theme-color" content="#0c0c0d">
+<link rel="icon" type="image/svg+xml" href="/static/icon.svg">
+<link rel="apple-touch-icon" sizes="180x180" href="/static/icon-180.png">
 <link rel="manifest" href="/manifest.json">
 <script src="/static/pdf.min.js"></script>
 <title>FileDeck</title>
@@ -827,7 +829,8 @@ async function doLogin() {
     document.getElementById("loginErr").textContent = "";
     await boot();
   } else {
-    document.getElementById("loginErr").textContent = "Incorrect PIN";
+    const err = await res.json().catch(() => ({}));
+    document.getElementById("loginErr").textContent = err.error || "Incorrect PIN";
     pinInput.value = "";
     syncPinDots();
   }
@@ -1026,7 +1029,7 @@ function buildFolderCardEl(item, isFront) {
         <div class="file-name">${esc(item.name)}</div>
         <div class="file-size">${fmtBytes(item.size)}</div>
       </div>
-      <div class="file-path">${item.file_count.toLocaleString()} files · ${esc(item.parent || "inbox")}</div>
+      <div class="file-path">${item.file_count.toLocaleString()} files · ${esc(item.parent || "root")}</div>
       <div class="meta-actions">
         <button class="chip primary" onclick="event.stopPropagation();drillIntoFolder('${frelEsc}', 'files')">${ICONS.folder} Open Files</button>
         <button class="chip" onclick="event.stopPropagation();drillIntoFolder('${frelEsc}', 'folders')">Subfolders</button>
@@ -1048,7 +1051,7 @@ function buildCardEl(item, isFront) {
 
   if (item.kind === "image" || item.kind === "model3d") {
     const prevUrl = `/api/preview?path=${qPath}`;
-    mediaHtml = `<img src="${prevUrl}" alt="${esc(item.name)}" draggable="false" onerror="this.outerHTML='<div class=file-fallback><div class=type-badge>${kindIcon(item.kind)}</div><div>${esc(item.ext.toUpperCase())}</div></div>'">
+    mediaHtml = `<img src="${prevUrl}" alt="${esc(item.name)}" draggable="false" onerror="this.style.display='none';this.nextElementSibling.style.display='flex'"><div class="file-fallback" style="display:none"><div class="type-badge">${kindIcon(item.kind)}</div><div>${esc(item.ext.toUpperCase().replace(".",""))}</div></div>
       ${isFront ? `<button class="zoom-btn" aria-label="Fullscreen" onclick="event.stopPropagation();openLightbox('${prevUrl}')">${ICONS.zoom}</button>` : ""}`;
   } else if (item.kind === "epub") {
     mediaHtml = `<img src="/api/preview?path=${qPath}" alt="${esc(item.name)}" draggable="false" onerror="this.style.display='none';this.nextElementSibling.style.display='block'"><div class="text-preview" style="display:none" data-text-path="${esc(item.rel_path)}">Loading book metadata...</div>`;
@@ -1087,7 +1090,7 @@ function buildCardEl(item, isFront) {
     : "";
 
   const extLabel = (item.ext || "").toUpperCase().replace(".", "") || "FILE";
-  const shortDir = item.folder ? item.folder.split("/").slice(-2).join("/") : "inbox";
+  const shortDir = item.folder ? item.folder.split("/").slice(-2).join("/") : "root";
 
   card.innerHTML = `
     <div class="stamp keep">KEEP</div>
@@ -1504,7 +1507,7 @@ async function loadList(status) {
   box.innerHTML = data.items.map(it => {
     const q = encodeURIComponent(it.rel_path) + (status === "trash" ? "&trash=1" : "");
     const thumb = (it.kind === "image" || it.kind === "video" || it.kind === "epub")
-      ? `<img class="row-thumb" src="/api/preview?path=${q}" alt="" loading="lazy" onerror="this.outerHTML='<div class=row-thumb>${kindIcon(it.kind)}</div>'">`
+      ? `<img class="row-thumb" src="/api/preview?path=${q}" alt="" loading="lazy" onerror="this.style.display='none';this.nextElementSibling.style.display='flex'"><div class="row-thumb" style="display:none">${kindIcon(it.kind)}</div>`
       : `<div class="row-thumb">${kindIcon(it.kind)}</div>`;
     const btns = status === "trash"
       ? `<button class="mini-btn" onclick="restoreItem('${esc(it.rel_path).replace(/'/g,"\\'")}')">Restore</button>`
@@ -1514,7 +1517,7 @@ async function loadList(status) {
       ${thumb}
       <div class="row-info">
         <div class="row-name">${esc(it.name)}</div>
-        <div class="row-sub">${fmtBytes(it.size)} · ${esc(it.folder || "inbox")}</div>
+        <div class="row-sub">${fmtBytes(it.size)} · ${esc(it.folder || "root")}</div>
       </div>
       <div class="row-btns">${btns}</div>
     </div>`;
