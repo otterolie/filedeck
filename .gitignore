@@ -1,0 +1,15 @@
+# Runtime state, credentials, and caches (NEVER commit)
+data/
+bin/
+config.json
+*.db
+*.db-wal
+*.db-shm
+
+# Python & OS clutter
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.DS_Store
+Thumbs.db

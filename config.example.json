@@ -1,0 +1,37 @@
+{
+  "title": "FileDeck",
+  "root": "/path/to/unsorted-folder",
+  "trash_dir": "_FILEDECK_TRASH",
+  "host": "127.0.0.1",
+  "port": 8787,
+  "default_scope": "",
+  "exclude": [
+    "important-backup.img.gz"
+  ],
+  "skip_files": [
+    ".DS_Store",
+    "Thumbs.db"
+  ],
+  "skip_dirs": [
+    "@eaDir",
+    "#recycle",
+    "__MACOSX",
+    ".git",
+    "node_modules"
+  ],
+  "scopes": [],
+  "destinations": {
+    "archive": {
+      "label": "Archive",
+      "path": "/path/to/archive"
+    },
+    "photos": {
+      "label": "Photos",
+      "path": "/path/to/photos"
+    },
+    "documents": {
+      "label": "Documents",
+      "path": "/path/to/documents"
+    }
+  }
+}

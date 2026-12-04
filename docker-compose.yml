@@ -1,0 +1,20 @@
+services:
+  filedeck:
+    build: .
+    container_name: filedeck
+    restart: unless-stopped
+    ports:
+      # Bound to localhost by default (ideal for Tailscale / SSH tunnel / reverse proxy).
+      # Change to "8787:8787" to expose on your local LAN.
+      - "127.0.0.1:8787:8787"
+    environment:
+      FILEDECK_TITLE: FileDeck
+      FILEDECK_ROOT: /inbox
+      FILEDECK_DATA_DIR: /data
+      # Optional: set a fixed 6-digit PIN (otherwise auto-generated in /data/config.json)
+      # FILEDECK_PIN: "123456"
+    volumes:
+      - ./data:/data
+      - /path/to/your/unsorted:/inbox
+      # Optional: mount archive destinations if you configure "destinations" in data/config.json
+      # - /path/to/your/archive:/archive
